@@ -10,7 +10,6 @@ from datetime import datetime
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 import anthropic
-import openai
 import gspread
 from google.oauth2.service_account import Credentials
 import requests
@@ -291,49 +290,27 @@ def _call_claude(client, system_prompt, user_content, max_tokens):
     return message.content[0].text
 
 
-def _call_gpt4o(system_prompt, user_content, max_tokens):
-    """OpenAI GPT-4oを呼び出してレスポンステキストを返す"""
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("環境変数 OPENAI_API_KEY を設定してください")
-    client = openai.OpenAI(api_key=api_key)
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        temperature=0,
-        max_tokens=max_tokens,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content}
-        ]
-    )
-    return response.choices[0].message.content
-
-
-def _call_with_fallback(step_name, claude_client, system_prompt, user_content, max_tokens):
-    """ClaudeでAPIを呼び出し、3回失敗時はGPT-4oにフォールバック"""
+def _call_claude_with_retry(step_name, claude_client, system_prompt, user_content, max_tokens):
+    """Claude APIを呼び出し、失敗時は最大3回までリトライする"""
+    last_error = None
     for attempt in range(1, 4):
         try:
             text = _call_claude(claude_client, system_prompt, user_content, max_tokens)
             if attempt > 1:
                 logging.info(f"  {step_name}: Claude API {attempt}回目で成功")
-            return text, "Claude"
+            return text
         except Exception as e:
+            last_error = e
             wait_sec = 5 * attempt
             logging.warning(f"  {step_name}: Claude API失敗（{attempt}回目）: {e} → {wait_sec}秒後リトライ")
             time.sleep(wait_sec)
 
-    logging.warning(f"  {step_name}: Claude API 3回失敗 → GPT-4oにフォールバック")
-    try:
-        text = _call_gpt4o(system_prompt, user_content, max_tokens)
-        logging.info(f"  {step_name}: GPT-4o成功")
-        return text, "GPT-4o"
-    except Exception as e:
-        logging.error(f"  {step_name}: GPT-4oも失敗: {e}")
-        raise RuntimeError(f"{step_name}: Claude・GPT-4o両方失敗") from e
+    logging.error(f"  {step_name}: Claude API 3回失敗")
+    raise RuntimeError(f"{step_name}: Claude API 3回失敗") from last_error
 
 
 def check_with_claude(text, previous_result=None, page=None):
-    """Claude APIでテキストをチェック（3回失敗時はGPT-4oにフォールバック）"""
+    """Claude APIでテキストをチェック（失敗時は最大3回リトライ）"""
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
         raise ValueError("環境変数 ANTHROPIC_API_KEY を設定してください")
@@ -427,15 +404,15 @@ def check_with_claude(text, previous_result=None, page=None):
 
     try:
         # ── Step 1：表記・法令・必須項目・エリアチェック
-        response_text1, used_api1 = _call_with_fallback("Step1", client, PROMPT_STEP1, user_content, 8192)
+        response_text1 = _call_claude_with_retry("Step1", client, PROMPT_STEP1, user_content, 8192)
         json_match1 = re.search(r'\{.*\}', response_text1, re.DOTALL)
         if not json_match1:
-            logging.error(f"Step1: {used_api1} APIのレスポンスからJSONを抽出できませんでした")
+            logging.error("Step1: Claude APIのレスポンスからJSONを抽出できませんでした")
             logging.error(f"Step1 レスポンス生テキスト: {response_text1}")
             return None
 
         step1_result = json.loads(json_match1.group())
-        logging.info(f"  Step 1 完了（{used_api1}）")
+        logging.info("  Step 1 完了")
 
         # ── Step 2：こだわりタグ判定 + 総括
         attached_tags = extract_attached_tags(text)
@@ -453,15 +430,15 @@ def check_with_claude(text, previous_result=None, page=None):
             f"{json.dumps(step1_result, ensure_ascii=False, indent=2)}"
         )
 
-        response_text2, used_api2 = _call_with_fallback("Step2", client, PROMPT_STEP2, step2_user_content, 4096)
+        response_text2 = _call_claude_with_retry("Step2", client, PROMPT_STEP2, step2_user_content, 4096)
         json_match2 = re.search(r'\{.*\}', response_text2, re.DOTALL)
         if not json_match2:
-            logging.error(f"Step2: {used_api2} APIのレスポンスからJSONを抽出できませんでした")
+            logging.error("Step2: Claude APIのレスポンスからJSONを抽出できませんでした")
             logging.error(f"Step2 レスポンス生テキスト: {response_text2}")
             return None
 
         step2_result = json.loads(json_match2.group())
-        logging.info(f"  Step 2 完了（{used_api2}）")
+        logging.info("  Step 2 完了")
 
         # Step1 + Step2 の結果を統合
         merged = {**step1_result, **step2_result}
