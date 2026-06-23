@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+check_log.txt*
+check_error.log*
