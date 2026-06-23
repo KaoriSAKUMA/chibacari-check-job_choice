@@ -569,10 +569,6 @@ def main():
 
             if not jobs:
                 logging.info("処理する求人がありません")
-                send_slack_notification(
-                    f"【求人チェック完了（個別指定）】\n"
-                    f"処理件数: 0件"
-                )
                 return
 
             # 会社ごとに直前のチェック結果を保持（同一企業の指摘ムラ防止）
@@ -668,16 +664,10 @@ def main():
         finally:
             browser.close()
 
-    # ── 完了通知 ──────────────────────────────────────────────
+    # ── 完了ログ ──────────────────────────────────────────────
     logging.info("=" * 60)
     logging.info(f"処理完了: 成功={success_count}件, エラー={error_count}件")
     logging.info("=" * 60)
-
-    send_slack_notification(
-        f"【求人チェック完了（個別指定）】\n"
-        f"処理件数: {success_count}件\n"
-        f"エラー件数: {error_count}件"
-    )
 
 
 if __name__ == "__main__":
