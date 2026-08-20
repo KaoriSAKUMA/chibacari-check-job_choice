@@ -20,8 +20,8 @@ from min_wage_check import (
     FALLBACK_DAYS, FALLBACK_HOURS,
 )
 
-CHIBA = 1140
-TOKYO = 1226
+CHIBA = 1195
+TOKYO = 1280
 
 
 def _extract_fixed_overtime_local(text):
