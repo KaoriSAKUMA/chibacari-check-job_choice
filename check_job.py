@@ -22,9 +22,9 @@ from pre_detector import (
     detect_colon_mix,
     detect_railway_names,
     detect_typos,
-    check_links,
-    extract_urls,
+    detect_koeru_misuse,
 )
+import link_checker
 from prompt_step1 import PROMPT_STEP1
 from prompt_step2 import PROMPT_STEP2
 
@@ -169,94 +169,6 @@ def get_preview_text(page, preview_url):
         return None
 
 
-# リンク先がエラー（リンク切れ・削除・非公開等）であることを示す文言
-LINK_ERROR_PHRASES = [
-    # 日本語
-    "ご利用いただけません",
-    "利用できません",
-    "ページが見つかりません",
-    "ページが見つかりませんでした",
-    "お探しのページは見つかりません",
-    "お探しのページが見つかりません",
-    "ページは存在しません",
-    "存在しないか、削除",
-    "削除された可能性",
-    "削除されている可能性",
-    "リンクが破損",
-    "リンクが切れている",
-    "プロフィールが削除",
-    "アカウントは存在しません",
-    "アカウントが見つかりません",
-    # 英語
-    "isn't available",
-    "is not available",
-    "page not found",
-    "page isn't available",
-    "content isn't available",
-    "no longer available",
-    "doesn't exist",
-    "account doesn't exist",
-    "sorry, this page",
-]
-
-
-def check_links_browser(page, text, nav_timeout=30000, wait_ms=4000):
-    """
-    原稿内のURLを実際のブラウザ(Playwright)で開き、描画後の中身まで見て
-    到達可否を判定する。JSで描画されるエラー（Instagramの「Profileは利用
-    できません」等）も検出する。結果は step3_context に転記する行のリスト。
-    URLが無い場合は空リストを返す。
-    """
-    urls = extract_urls(text)
-    if not urls:
-        return []
-    results = []
-    for url in urls:
-        results.append(_probe_url_browser(page, url, nav_timeout, wait_ms))
-    return results
-
-
-def _probe_url_browser(page, url, nav_timeout, wait_ms):
-    """1件のURLをブラウザで開いて到達可否を判定し、結果1行を返す。"""
-    tab = None
-    try:
-        tab = page.context.new_page()
-        resp = tab.goto(url, timeout=nav_timeout, wait_until="domcontentloaded")
-        status = resp.status if resp is not None else None
-        time.sleep(wait_ms / 1000)  # JS描画を待つ
-        try:
-            title = tab.title() or ""
-        except Exception:
-            title = ""
-        try:
-            body = tab.inner_text("body")
-        except Exception:
-            body = ""
-        haystack = (title + "\n" + body).lower()
-
-        # ① HTTPステータスがエラーなら到達不可
-        if status is not None and status >= 400:
-            return f"・{url} → 到達不可（HTTP {status}・リンク切れの可能性）"
-        # ② 中身がエラー表示（ソフト404・削除・非公開）なら到達不可
-        for phrase in LINK_ERROR_PHRASES:
-            if phrase.lower() in haystack:
-                return (
-                    f"・{url} → 到達不可（ページがエラー表示：「{phrase}」を検出"
-                    f"／リンク切れ・削除・非公開の可能性）"
-                )
-        return f"・{url} → 到達OK"
-    except PlaywrightTimeout:
-        return f"・{url} → 到達不可（タイムアウト）"
-    except Exception as e:
-        return f"・{url} → 確認不可（{type(e).__name__}）"
-    finally:
-        if tab is not None:
-            try:
-                tab.close()
-            except Exception:
-                pass
-
-
 def clean_ok_fields(result):
     """
     ✅OK と判定された列に余分な補足が混入している場合、'✅OK' の1行に整形する。
@@ -309,7 +221,7 @@ def _call_claude_with_retry(step_name, claude_client, system_prompt, user_conten
     raise RuntimeError(f"{step_name}: Claude API 3回失敗") from last_error
 
 
-def check_with_claude(text, previous_result=None, page=None):
+def check_with_claude(text, previous_result=None):
     """Claude APIでテキストをチェック（失敗時は最大3回リトライ）"""
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
@@ -324,11 +236,9 @@ def check_with_claude(text, previous_result=None, page=None):
     colon_mix_issues = detect_colon_mix(text)
     railway_issues   = detect_railway_names(text)
     typo_issues      = detect_typos(text)
-    # リンク到達確認：ブラウザが使える場合は中身まで確認、無い場合は軽量版
-    if page is not None:
-        link_results = check_links_browser(page, text)
-    else:
-        link_results = check_links(text)
+    koeru_issues     = detect_koeru_misuse(text)
+    # リンク死活確認（link_checker：SNSのbot対策を考慮し、切れ/要目視/確認済みに分類）
+    link_results     = link_checker.check_links(text)
 
     if halfwidth_issues:  logging.info(f"  半角記号を事前検出: {len(halfwidth_issues)}種類")
     if env_char_issues:   logging.info(f"  環境依存文字を事前検出: {len(env_char_issues)}件")
@@ -336,6 +246,7 @@ def check_with_claude(text, previous_result=None, page=None):
     if colon_mix_issues:  logging.info(f"  コロン混在を事前検出")
     if railway_issues:    logging.info(f"  路線名要確認を事前検出: {len(railway_issues)}件")
     if typo_issues:       logging.info(f"  誤表記を事前検出: {len(typo_issues)}件")
+    if koeru_issues:      logging.info(f"  超える/越えるの誤りを事前検出: {len(koeru_issues)}件")
     if link_results:      logging.info(f"  リンク到達確認: {len(link_results)}件")
 
     # ユーザーコンテンツを構築
@@ -382,19 +293,27 @@ def check_with_claude(text, previous_result=None, page=None):
         prefix += "以下の誤表記が検出されました。step2_typoに必ず含めて指摘してください：\n"
         prefix += "\n".join(typo_issues) + "\n\n"
 
-    # リンク到達確認：URLがある場合はその結果を、無い場合は「リンクなし」をstep3_contextへ
-    prefix += "【事前検出：リンク到達確認】\n"
+    if koeru_issues:
+        prefix += "【事前検出：超える／越えるの誤り】\n"
+        prefix += "以下の「超える↔越える」の取り違えが検出されました。step2_typoに必ず含めて指摘してください：\n"
+        prefix += "\n".join(koeru_issues) + "\n\n"
+
+    # リンク到達確認：結果をstep3_contextへ転記。確認対象URLが無ければ「リンクなし」
+    prefix += "【事前検出：リンク】\n"
     if link_results:
         prefix += (
-            "原稿内のURLについて到達可否を自動確認しました。step3_contextの先頭に"
-            "「リンクあり（要目視確認）」と書き、以下の結果をそのまま列挙してください"
-            "（自分で判定し直さず、この結果を転記すること）：\n"
+            "原稿内のリンクをPythonで死活確認しました。step3_context の先頭に"
+            "「リンクあり（要目視確認）」と書き、続けて以下の各行をそのまま転記してください"
+            "（→以降の判定〔到達OK／🟡 要目視／🔴 リンク切れ〕も消さずにそのまま残すこと。"
+            "自分でURLを開き直したり判定し直したりしないこと）。"
+            "CMSプレースホルダー（「写真１ キャプチャー」等）の残存があれば step3_context に追記してよい：\n"
         )
         prefix += "\n".join(link_results) + "\n\n"
     else:
         prefix += (
-            "原稿内にURL（http:// または https:// で始まるリンク）は検出されませんでした。"
-            "step3_contextには「✅OK」改行「リンクなし」とだけ出力してください。\n\n"
+            "原稿内に確認対象の外部リンクはありませんでした。"
+            "step3_contextには「✅OK」改行「リンクなし」と出力してください"
+            "（CMSプレースホルダー残存があればそれを step3_context に指摘）。\n\n"
         )
 
     if prefix:
@@ -474,7 +393,7 @@ def get_worksheet():
         headers = [
             "チェック日時", "掲載開始日", "求人ID", "会社名", "職種名", "プレビューURL",
             "必須項目", "表記・文法", "語彙・文脈", "年齢制限", "最低賃金",
-            "固定残業代", "試用期間", "社会保険", "差別的表現", "誇大表現",
+            "固定残業代", "雇用・試用期間", "社会保険", "差別的表現", "誇大表現",
             "勤務地×エリア", "こだわりタグ", "総括", "判定"
         ]
         worksheet.append_row(headers)
@@ -609,7 +528,7 @@ def main():
                     if previous:
                         logging.info(f"  同一企業の前回チェック結果をコンテキストとして付加: {company}")
                     logging.info(f"  Claude APIでチェック中...")
-                    check_result = check_with_claude(preview_text, previous_result=previous, page=page)
+                    check_result = check_with_claude(preview_text, previous_result=previous)
                     if not check_result:
                         logging.error(f"  Claudeチェック失敗（リトライ待機）: ID={job['job_id']}")
                         failed_jobs.append(job)  # リトライリストに追加
@@ -645,7 +564,7 @@ def main():
                         preview_text = extract_job_content(preview_text)
                         company = job["company_name"]
                         previous = company_last_result.get(company)
-                        check_result = check_with_claude(preview_text, previous_result=previous, page=page)
+                        check_result = check_with_claude(preview_text, previous_result=previous)
 
                         if not check_result:
                             logging.error(f"  リトライも失敗: ID={job['job_id']}")
