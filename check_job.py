@@ -90,8 +90,11 @@ def load_jobs_from_file(page):
         if not preview_url:
             continue
 
-        # URLから数字7桁以上の求人IDを自動抽出
-        id_match = re.search(r'(\d{7,})', preview_url)
+        # URLの id= クエリパラメータから求人IDを自動抽出
+        # （下書きプレビューURL等、桁数の少ないIDにも対応。id= が無い場合は数字7桁以上を採用）
+        id_match = re.search(r'[?&]id=(\d+)', preview_url)
+        if not id_match:
+            id_match = re.search(r'(\d{7,})', preview_url)
         job_id = id_match.group(1) if id_match else "不明"
 
         logging.info(f"求人ID {job_id} を追加: {preview_url}")
@@ -188,6 +191,28 @@ def clean_ok_fields(result):
         if isinstance(value, str) and "✅OK" in value and "🔴NG" not in value and "🟡要確認" not in value:
             result[field] = "✅OK"
     return result
+
+
+def _extract_json(response_text, step_name):
+    """
+    ClaudeのレスポンステキストからJSONオブジェクトを1つだけ抽出する。
+    最初の '{' から json.JSONDecoder.raw_decode で読み取り、それ以降に
+    説明文や余分なテキストが続いていても無視する（貪欲な正規表現による
+    「Extra data」パースエラーを避けるため）。
+    """
+    start = response_text.find('{')
+    if start == -1:
+        logging.error(f"{step_name}: Claude APIのレスポンスからJSONを抽出できませんでした")
+        logging.error(f"{step_name} レスポンス生テキスト: {response_text}")
+        return None
+
+    try:
+        result, _ = json.JSONDecoder().raw_decode(response_text, start)
+        return result
+    except json.JSONDecodeError as e:
+        logging.error(f"{step_name}: JSON抽出エラー: {e}")
+        logging.error(f"{step_name} レスポンス生テキスト: {response_text}")
+        return None
 
 
 def _call_claude(client, system_prompt, user_content, max_tokens):
@@ -324,13 +349,9 @@ def check_with_claude(text, previous_result=None):
     try:
         # ── Step 1：表記・法令・必須項目・エリアチェック
         response_text1 = _call_claude_with_retry("Step1", client, PROMPT_STEP1, user_content, 8192)
-        json_match1 = re.search(r'\{.*\}', response_text1, re.DOTALL)
-        if not json_match1:
-            logging.error("Step1: Claude APIのレスポンスからJSONを抽出できませんでした")
-            logging.error(f"Step1 レスポンス生テキスト: {response_text1}")
+        step1_result = _extract_json(response_text1, "Step1")
+        if step1_result is None:
             return None
-
-        step1_result = json.loads(json_match1.group())
         logging.info("  Step 1 完了")
 
         # ── Step 2：こだわりタグ判定 + 総括
@@ -350,13 +371,9 @@ def check_with_claude(text, previous_result=None):
         )
 
         response_text2 = _call_claude_with_retry("Step2", client, PROMPT_STEP2, step2_user_content, 4096)
-        json_match2 = re.search(r'\{.*\}', response_text2, re.DOTALL)
-        if not json_match2:
-            logging.error("Step2: Claude APIのレスポンスからJSONを抽出できませんでした")
-            logging.error(f"Step2 レスポンス生テキスト: {response_text2}")
+        step2_result = _extract_json(response_text2, "Step2")
+        if step2_result is None:
             return None
-
-        step2_result = json.loads(json_match2.group())
         logging.info("  Step 2 完了")
 
         # Step1 + Step2 の結果を統合
